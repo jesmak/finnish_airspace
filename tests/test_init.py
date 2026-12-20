@@ -63,6 +63,8 @@ def answer(
     next_update: str = "1030",
     bulletin_status: int = 200,
     enr_status: int = 200,
+    supplement_status: int = 200,
+    supplement: bytes = SUPPLEMENT_PDF,
     last_modified: str = "Mon, 02 Nov 2026 09:31:22 GMT",
 ) -> None:
     aioclient_mock.clear_requests()
@@ -73,7 +75,7 @@ def answer(
         headers={"ETag": '"b1"', "Last-Modified": last_modified},
     )
     aioclient_mock.get(ENR_5_1_URL, status=enr_status, text=ENR_5_1, headers={"ETag": '"e1"'})
-    aioclient_mock.get(SUPPLEMENT, content=SUPPLEMENT_PDF)
+    aioclient_mock.get(SUPPLEMENT, status=supplement_status, content=supplement)
 
 
 def fetched(aioclient_mock: AiohttpClientMocker) -> list[str]:
@@ -253,6 +255,72 @@ async def test_the_aip_once_a_day_and_each_supplement_once(
     await refresh(hass, entry, freezer, minutes=24 * 60)
     assert fetched(aioclient_mock) == [BULLETIN_URL, ENR_5_1_URL]
     assert aioclient_mock.mock_calls[1][3]["If-None-Match"] == '"e1"'
+
+
+@pytest.mark.parametrize(("status", "again_in_minutes"), [(404, 24 * 60), (500, 30)])
+async def test_a_missing_supplement_is_asked_for_again_a_day_later(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer: FrozenDateTimeFactory, status: int, again_in_minutes: int
+) -> None:
+    """A supplement that isn't there stays so for a while. One that fails otherwise is asked for at the next poll."""
+    answer(aioclient_mock, DANGER, supplement_status=status)
+    entry = await set_up(hass)
+    assert SUPPLEMENT in fetched(aioclient_mock)
+
+    answer(aioclient_mock, DANGER, supplement_status=status)
+    await refresh(hass, entry, freezer, minutes=again_in_minutes - 1)
+    assert (SUPPLEMENT in fetched(aioclient_mock)) is (status == 500)
+
+    answer(aioclient_mock, DANGER)
+    await refresh(hass, entry, freezer, minutes=2)
+    assert SUPPLEMENT in fetched(aioclient_mock)
+    assert entry.runtime_data.supplements
+
+
+async def test_an_unreadable_supplement_is_asked_for_again_a_day_later(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer: FrozenDateTimeFactory
+) -> None:
+    answer(aioclient_mock, DANGER, supplement=b"<html>Not found</html>")
+    entry = await set_up(hass)
+    assert SUPPLEMENT in fetched(aioclient_mock)
+    assert entry.runtime_data.supplements == {}
+
+    answer(aioclient_mock, DANGER, supplement=b"<html>Not found</html>")
+    await refresh(hass, entry, freezer, minutes=24 * 60 - 1)
+    assert SUPPLEMENT not in fetched(aioclient_mock)
+
+    answer(aioclient_mock, DANGER)
+    await refresh(hass, entry, freezer, minutes=2)
+    assert SUPPLEMENT in fetched(aioclient_mock)
+    assert entry.runtime_data.supplements
+
+
+async def test_the_memory_is_saved_when_it_changes_and_once_a_day(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, freezer: FrozenDateTimeFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer(aioclient_mock, RESTRICTED, DANGER)
+    entry = await set_up(hass)
+    saves = []
+    monkeypatch.setattr(entry.runtime_data._store, "async_delay_save", lambda data, delay: saves.append(data()))
+
+    answer(aioclient_mock, RESTRICTED, DANGER)
+    await refresh(hass, entry, freezer)
+    assert saves == [], "nothing new"
+
+    answer(aioclient_mock, RESTRICTED, DANGER, NEW_AREA)
+    await refresh(hass, entry, freezer)
+    assert "area:EFR1901" in saves[-1]["seen"]
+
+    answer(aioclient_mock, RESTRICTED, DANGER, NEW_AREA)
+    await refresh(hass, entry, freezer, minutes=22 * 60)
+    assert len(saves) == 1
+    # ENR 5.1 checked just now, so its check doesn't save at the day mark.
+    entry.runtime_data._enr_checked = datetime.now(UTC)
+    answer(aioclient_mock, RESTRICTED, DANGER, NEW_AREA)
+    await refresh(hass, entry, freezer, minutes=119)
+    assert len(saves) == 1, "a minute short of a day since the last save"
+    answer(aioclient_mock, RESTRICTED, DANGER, NEW_AREA)
+    await refresh(hass, entry, freezer, minutes=1)
+    assert len(saves) == 2, "a day since the last save"
 
 
 async def test_an_unchanged_bulletin_is_not_read_again(
